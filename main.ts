@@ -1,5 +1,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { solveLarge } from './large.mjs';
+import { solveWithLearning } from './learning.mjs';
 
 // Number of compatible arrangements of the first p cells using the first g clues.
 function prefixes(cells, groups) {
@@ -69,9 +71,21 @@ function analyze(cells, groups) {
 
 // Messages between crossing lines give the search a whole-board estimate. They only
 // affect branching order; the exact line constraints still decide every forced move.
-function estimate(lines, clues, height, grid, rounds, feedback) {
-  const messages = [new Float64Array(grid.length), new Float64Array(grid.length)];
-  const models = clues.map((groups, line) => {
+function estimate(lines, clues, height, grid, rounds, feedback, seed = 0, memory = {}) {
+  const messages = memory.messages ?? [new Float64Array(grid.length), new Float64Array(grid.length)];
+  if (seed && !memory.messages) {
+    let state = seed;
+    for (const channel of messages) {
+      for (let cell = 0; cell < grid.length; cell++) {
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        channel[cell] = (state >>> 0) / 4294967296 - 0.5;
+      }
+    }
+  }
+  memory.messages = messages;
+  const models = memory.models ?? clues.map((groups, line) => {
     // At a gap, white loops. Painting enters a fixed-length run. Its last cell
     // must transition through white before the next run can start.
     const empty = [0], paint = [-1];
@@ -93,10 +107,14 @@ function estimate(lines, clues, height, grid, rounds, feedback) {
     return { empty, paint, states, forward: new Float64Array((n + 1) * states),
       backward: new Float64Array((n + 1) * states), odds: new Float64Array(n) };
   });
+  memory.models = models;
+  const bounded = Boolean(memory.compact);
   for (let round = 0; round < rounds; round++) {
     for (let line = 0; line < lines.length; line++) {
       const cells = lines[line], dir = Number(line >= height);
       const { empty, paint, states, forward, backward, odds } = models[line];
+      const last = states - 1;
+      const slack = cells.length - Math.max(0, last - 1);
       forward.fill(0);
       forward[0] = 1;
       for (let i = 0; i < cells.length; i++) {
@@ -105,7 +123,9 @@ function estimate(lines, clues, height, grid, rounds, feedback) {
         const on = grid[cell] ? Number(grid[cell] === 2) : 1 / (1 + Math.exp(-feedback * incoming));
         odds[i] = on;
         let norm = 0;
-        for (let s = 0; s < states; s++) {
+        const from = bounded ? Math.max(0, i - slack) : 0;
+        const to = bounded ? Math.min(last, i) : last;
+        for (let s = from; s <= to; s++) {
           const f = forward[pos + s];
           if (empty[s] >= 0) {
             const v = f * (1 - on);
@@ -118,15 +138,18 @@ function estimate(lines, clues, height, grid, rounds, feedback) {
             norm += v;
           }
         }
-        if (norm) for (let s = 0; s < states; s++) forward[next+s] /= norm;
+        if (norm) for (let s = from; s <= Math.min(last, to + 1); s++) forward[next+s] /= norm;
       }
       const end = cells.length * states;
       backward[end+states-1] = 1;
       if (states > 1) backward[end+states-2] = 1;
+      if (bounded) backward.fill(0, 0, end);
       for (let i = cells.length-1; i >= 0; i--) {
         const pos = i * states, next = pos + states, on = odds[i];
         let wb = 0, ww = 0, norm = 0;
-        for (let s = 0; s < states; s++) {
+        const from = bounded ? Math.max(0, i - slack) : 0;
+        const to = bounded ? Math.min(last, i) : last;
+        for (let s = from; s <= to; s++) {
           const e = empty[s] < 0 ? 0 : backward[next+empty[s]];
           const b = paint[s] < 0 ? 0 : backward[next+paint[s]];
           const f = forward[pos+s];
@@ -136,7 +159,7 @@ function estimate(lines, clues, height, grid, rounds, feedback) {
           backward[pos+s] = v;
           norm += v;
         }
-        if (norm) for (let s = 0; s < states; s++) backward[pos+s] /= norm;
+        if (norm) for (let s = from; s <= to; s++) backward[pos+s] /= norm;
         const value = Math.min(8, Math.max(-8, Math.log((wb+1e-75)/(ww+1e-75))));
         const cell = cells[i];
         messages[dir][cell] = 0.5 * (messages[dir][cell] + value);
@@ -214,23 +237,79 @@ function solve(width, height, clues, budget, rounds, weight, feedback = 1) {
   return search(new Uint8Array(width * height), Array(lines.length), Array.from(lines.keys()));
 }
 
-const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-for (const id of readdirSync(input).sort()) {
-  const rows = readFileSync(join(input, id, 'puzzle.txt'), 'utf8').trim().split(/\r?\n/);
-  const [width, height] = rows[0].trim().split(/\s+/).map(Number);
-  const clues = rows.slice(1).map(line => line.trim().split(/\s+/).map(Number).filter(v => v > 0));
-  // The restarts vary message convergence and traversal order. Fixed work limits
-  // keep every choice reproducible, including when a puzzle exhausts its budget.
-  let solution = solve(width, height, clues, 10000000, 40, 2);
-  if (!solution) solution = solve(width, height, clues, 6500000, 18, 0.7);
+function solveWithRestarts(width, height, clues) {
+  let solution = solve(width, height, clues, 10_000_000, 40, 2);
+  if (!solution) solution = solve(width, height, clues, 6_500_000, 18, 0.7);
   if (!solution) {
     const transposed = clues.slice(height).concat(clues.slice(0, height));
-    const swapped = solve(height, width, transposed, 9000000, 42, 1.5);
+    const swapped = solve(height, width, transposed, 9_000_000, 42, 1.5);
     if (swapped) solution = Uint8Array.from({ length: width * height }, (_, i) =>
       swapped[(i % width) * height + Math.floor(i / width)]);
   }
-  if (!solution) solution = solve(width, height, clues, 9000000, 44, 1.4, 1.1);
+  return solution ?? solve(width, height, clues, 9_000_000, 44, 1.4, 1.1);
+}
+
+const standardLearning = { rounds: 35, feedback: 1, priorWeight: 1.35, refresh: 7, shrink: 5 };
+const extendedLearning = { ...standardLearning, restart: 160, updates: 180 };
+const higherFeedback = {
+  rounds: 44, feedback: 1.07, seed: 83, priorWeight: 2.2, refresh: 9,
+  shrink: 7, restart: 75, resetDistance: 10, decay: 0.96, updates: 185,
+};
+
+const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const puzzles = readdirSync(input).sort().map(id => {
+  const rows = readFileSync(join(input, id, 'puzzle.txt'), 'utf8').trim().split(/\r?\n/);
+  const [width, height] = rows[0].trim().split(/\s+/).map(Number);
+  const clues = rows.slice(1).map(line => line.trim().split(/\s+/).map(Number).filter(v => v > 0));
+  return { id, width, height, clues, solution: solveWithRestarts(width, height, clues) };
+});
+const large = puzzles.filter(puzzle => puzzle.width >= 60 && puzzle.height >= 60);
+const reverseLines = lines => lines.slice().reverse().map(runs => runs.slice().reverse());
+function learn(width, height, clues, limit, settings) {
+  return solveWithLearning(width, height, clues, estimate, limit, settings);
+}
+
+const attempts = [
+  {
+    work: 0,
+    run: ({ width, height, clues }) => {
+      const reverse = reverseLines(clues.slice(0, height)).concat(reverseLines(clues.slice(height)));
+      return solveLarge(width, height, reverse, estimate)?.reverse();
+    },
+  },
+  {
+    work: 50_000_000,
+    run: ({ width, height, clues }, limit) => learn(width, height, clues, limit, standardLearning),
+  },
+  {
+    work: 65_000_000,
+    run: ({ width, height, clues }, limit) => learn(width, height, clues, limit, higherFeedback),
+  },
+  {
+    work: 65_000_000,
+    run: ({ width, height, clues }, limit) => learn(width, height, clues, limit, extendedLearning),
+  },
+  {
+    work: 50_000_000,
+    run: ({ width, height, clues }, limit) => {
+      const transposed = clues.slice(height).concat(clues.slice(0, height));
+      const swapped = learn(height, width, transposed, limit, standardLearning);
+      return swapped && Uint8Array.from({ length: width * height }, (_, i) => swapped[(i % width) * height + Math.floor(i / width)]);
+    },
+  },
+];
+// Every large puzzle gets an early attempt before any puzzle consumes the
+// later fallback budget. Count work deterministically across the whole set.
+let remaining = 420_000_000;
+for (const { work, run } of attempts) {
+  for (const puzzle of large) {
+    if (puzzle.solution || work > remaining) continue;
+    remaining -= work;
+    puzzle.solution = run(puzzle, work);
+  }
+}
+for (const { id, width, height, solution } of puzzles) {
   const answer = [];
   for (let y = 0; y < height; y++) {
     let row = '';
