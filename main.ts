@@ -1,5 +1,6 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { solveByDecimation } from './decimation.mjs';
 import { solveLarge } from './large.mjs';
 import { solveWithLearning } from './learning.mjs';
 
@@ -109,6 +110,8 @@ function estimate(lines, clues, height, grid, rounds, feedback, seed = 0, memory
   });
   memory.models = models;
   const bounded = Boolean(memory.compact);
+  const { field } = memory;
+  const cap = field ? 29 : 8;
   for (let round = 0; round < rounds; round++) {
     for (let line = 0; line < lines.length; line++) {
       const cells = lines[line], dir = Number(line >= height);
@@ -119,7 +122,7 @@ function estimate(lines, clues, height, grid, rounds, feedback, seed = 0, memory
       forward[0] = 1;
       for (let i = 0; i < cells.length; i++) {
         const cell = cells[i], pos = i * states, next = pos + states;
-        const incoming = messages[1 - dir][cell];
+        const incoming = messages[1 - dir][cell] + (field ? field[cell] : 0);
         const on = grid[cell] ? Number(grid[cell] === 2) : 1 / (1 + Math.exp(-feedback * incoming));
         odds[i] = on;
         let norm = 0;
@@ -160,9 +163,11 @@ function estimate(lines, clues, height, grid, rounds, feedback, seed = 0, memory
           norm += v;
         }
         if (norm) for (let s = from; s <= to; s++) backward[pos+s] /= norm;
-        const value = Math.min(8, Math.max(-8, Math.log((wb+1e-75)/(ww+1e-75))));
+        const value = Math.min(cap, Math.max(-cap, Math.log((wb+1e-75)/(ww+1e-75))));
         const cell = cells[i];
-        messages[dir][cell] = 0.5 * (messages[dir][cell] + value);
+        messages[dir][cell] = field
+          ? 0.38 * messages[dir][cell] + 0.62 * value
+          : 0.5 * (messages[dir][cell] + value);
       }
     }
   }
@@ -237,16 +242,11 @@ function solve(width, height, clues, budget, rounds, weight, feedback = 1) {
   return search(new Uint8Array(width * height), Array(lines.length), Array.from(lines.keys()));
 }
 
-function solveWithRestarts(width, height, clues) {
-  let solution = solve(width, height, clues, 10_000_000, 40, 2);
-  if (!solution) solution = solve(width, height, clues, 6_500_000, 18, 0.7);
-  if (!solution) {
-    const transposed = clues.slice(height).concat(clues.slice(0, height));
-    const swapped = solve(height, width, transposed, 9_000_000, 42, 1.5);
-    if (swapped) solution = Uint8Array.from({ length: width * height }, (_, i) =>
-      swapped[(i % width) * height + Math.floor(i / width)]);
-  }
-  return solution ?? solve(width, height, clues, 9_000_000, 44, 1.4, 1.1);
+function transposedSearch(width, height, clues) {
+  const transposed = clues.slice(height).concat(clues.slice(0, height));
+  const solution = solve(height, width, transposed, 9_000_000, 42, 1.5);
+  return solution && Uint8Array.from({ length: width * height }, (_, i) =>
+    solution[(i % width) * height + Math.floor(i / width)]);
 }
 
 const standardLearning = { rounds: 35, feedback: 1, priorWeight: 1.35, refresh: 7, shrink: 5 };
@@ -262,9 +262,11 @@ const puzzles = readdirSync(input).sort().map(id => {
   const rows = readFileSync(join(input, id, 'puzzle.txt'), 'utf8').trim().split(/\r?\n/);
   const [width, height] = rows[0].trim().split(/\s+/).map(Number);
   const clues = rows.slice(1).map(line => line.trim().split(/\s+/).map(Number).filter(v => v > 0));
-  return { id, width, height, clues, solution: solveWithRestarts(width, height, clues) };
+  let solution = solve(width, height, clues, 10_000_000, 40, 2);
+  if (!solution) solution = solve(width, height, clues, 6_500_000, 18, 0.7);
+  return { id, width, height, clues, solution };
 });
-const large = puzzles.filter(puzzle => puzzle.width >= 60 && puzzle.height >= 60);
+
 const reverseLines = lines => lines.slice().reverse().map(runs => runs.slice().reverse());
 function learn(width, height, clues, limit, settings) {
   return solveWithLearning(width, height, clues, estimate, limit, settings);
@@ -272,26 +274,35 @@ function learn(width, height, clues, limit, settings) {
 
 const attempts = [
   {
+    largeOnly: true, work: 0,
+    run: ({ width, height, clues }) => solveByDecimation(width, height, clues, estimate),
+  },
+  {
+    largeOnly: true, work: 65_000_000,
+    run: ({ width, height, clues }, limit) => learn(width, height, clues, limit, higherFeedback),
+  },
+  {
     work: 0,
+    run: ({ width, height, clues }) => transposedSearch(width, height, clues)
+      ?? solve(width, height, clues, 9_000_000, 44, 1.4, 1.1),
+  },
+  {
+    largeOnly: true, work: 0,
     run: ({ width, height, clues }) => {
       const reverse = reverseLines(clues.slice(0, height)).concat(reverseLines(clues.slice(height)));
       return solveLarge(width, height, reverse, estimate)?.reverse();
     },
   },
   {
-    work: 50_000_000,
+    largeOnly: true, work: 50_000_000,
     run: ({ width, height, clues }, limit) => learn(width, height, clues, limit, standardLearning),
   },
   {
-    work: 65_000_000,
-    run: ({ width, height, clues }, limit) => learn(width, height, clues, limit, higherFeedback),
-  },
-  {
-    work: 65_000_000,
+    largeOnly: true, work: 65_000_000,
     run: ({ width, height, clues }, limit) => learn(width, height, clues, limit, extendedLearning),
   },
   {
-    work: 50_000_000,
+    largeOnly: true, work: 50_000_000,
     run: ({ width, height, clues }, limit) => {
       const transposed = clues.slice(height).concat(clues.slice(0, height));
       const swapped = learn(height, width, transposed, limit, standardLearning);
@@ -302,8 +313,9 @@ const attempts = [
 // Every large puzzle gets an early attempt before any puzzle consumes the
 // later fallback budget. Count work deterministically across the whole set.
 let remaining = 420_000_000;
-for (const { work, run } of attempts) {
-  for (const puzzle of large) {
+for (const { work, run, largeOnly } of attempts) {
+  for (const puzzle of puzzles) {
+    if (largeOnly && Math.min(puzzle.width, puzzle.height) < 60) continue;
     if (puzzle.solution || work > remaining) continue;
     remaining -= work;
     puzzle.solution = run(puzzle, work);
